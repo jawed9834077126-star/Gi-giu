@@ -1,0 +1,167 @@
+name: CALCU v23 - C++20 CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: calcu-v23-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, test and smoke test / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Do not enable setup-python's pip cache: this repository may be committed
+      # either at its root or inside calcu-digital-cpp/, and cache paths must
+      # exist before setup-python can initialize the cache.
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Locate project root
+        id: locate
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+
+          excluded = {'.git', '.venv', 'build', 'build-sanitizers', 'original-source-v23'}
+          matches = []
+          for current, dirs, files in os.walk('.'):
+              dirs[:] = [d for d in dirs if d not in excluded and not d.startswith('build-')]
+              names = set(files)
+              required = {'CMakeLists.txt', 'requirements-dev.txt'}
+              if required.issubset(names):
+                  root = Path(current).resolve()
+                  if (root / 'scripts' / 'validate_config.py').is_file() and \
+                     (root / 'src' / 'main.cpp').is_file() and \
+                     (root / 'tests' / 'core_tests.cpp').is_file():
+                      matches.append(root)
+
+          if len(matches) != 1:
+              raise SystemExit(
+                  f'Expected exactly one CALCU project root; found {len(matches)}: {matches}'
+              )
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          relative = matches[0].relative_to(workspace).as_posix()
+          relative = relative if relative != '.' else '.'
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'project_dir={relative}\n')
+          print(f'CALCU project root: {relative}')
+
+      - name: Install development validation dependency
+        run: python -m pip install --disable-pip-version-check -r "${{ steps.locate.outputs.project_dir }}/requirements-dev.txt"
+
+      - name: Validate configuration and workflow contract
+        run: python "${{ steps.locate.outputs.project_dir }}/scripts/validate_config.py"
+
+      - name: Show toolchain versions
+        run: |
+          cmake --version
+          python --version
+
+      - name: Configure Release build
+        run: >-
+          cmake -S "${{ steps.locate.outputs.project_dir }}" -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON
+          -DCALCU_WARNINGS_AS_ERRORS=ON
+
+      - name: Build Release targets
+        run: cmake --build build --config Release --parallel
+
+      - name: Run functional and concurrency tests
+        run: ctest --test-dir build --build-config Release --output-on-failure --no-tests=error
+
+      - name: Smoke test (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: ./build/calcu_app
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\build\Release\calcu_app.exe
+
+  sanitizers:
+    name: AddressSanitizer and UndefinedBehaviorSanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Locate project root
+        id: locate
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+
+          excluded = {'.git', '.venv', 'build', 'build-sanitizers', 'original-source-v23'}
+          matches = []
+          for current, dirs, files in os.walk('.'):
+              dirs[:] = [d for d in dirs if d not in excluded and not d.startswith('build-')]
+              names = set(files)
+              if {'CMakeLists.txt', 'requirements-dev.txt'}.issubset(names):
+                  root = Path(current).resolve()
+                  if (root / 'scripts' / 'validate_config.py').is_file() and \
+                     (root / 'src' / 'main.cpp').is_file() and \
+                     (root / 'tests' / 'core_tests.cpp').is_file():
+                      matches.append(root)
+
+          if len(matches) != 1:
+              raise SystemExit(
+                  f'Expected exactly one CALCU project root; found {len(matches)}: {matches}'
+              )
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          relative = matches[0].relative_to(workspace).as_posix()
+          relative = relative if relative != '.' else '.'
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'project_dir={relative}\n')
+          print(f'CALCU project root: {relative}')
+
+      - name: Configure Debug sanitizer build
+        run: >-
+          cmake -S "${{ steps.locate.outputs.project_dir }}" -B build-sanitizers
+          -DCMAKE_BUILD_TYPE=Debug
+          -DBUILD_TESTING=ON
+          -DCALCU_ENABLE_SANITIZERS=ON
+          -DCALCU_WARNINGS_AS_ERRORS=ON
+
+      - name: Build sanitizer targets
+        run: cmake --build build-sanitizers --parallel
+
+      - name: Run ASan/UBSan tests
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-sanitizers --output-on-failure --no-tests=error
